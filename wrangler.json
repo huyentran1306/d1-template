@@ -12,8 +12,5 @@
 	],
 	"observability": {
 		"enabled": true
-        },
-        "vars": {
-                "APP_URL": "http://localhost:3000",
-                "GOOGLE_CLIENT_ID": "",
-                "GOOGLE_CLIENT_SECRET": ""
+	}
+}

@@ -1167,6 +1167,7 @@ export default {
         if (id === 'google' && !sub && method === 'GET') {
           const clientId = env.GOOGLE_CLIENT_ID;
           if (!clientId) return err('Google OAuth not configured', 503);
+          const originApp = url.searchParams.get('app_url') || env.APP_URL || request.headers.get('referer')?.split('/').slice(0,3).join('/') || 'http://localhost:3000';
           const redirectUri = `${new URL(request.url).origin}/api/auth/google/callback`;
           const params = new URLSearchParams({
             client_id: clientId,
@@ -1174,6 +1175,7 @@ export default {
             response_type: 'code',
             scope: 'openid email profile',
             access_type: 'online',
+            state: encodeURIComponent(originApp),
           });
           return Response.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`, 302);
         }
@@ -1182,16 +1184,13 @@ export default {
         if (id === 'google' && sub === 'callback' && method === 'GET') {
           const clientId = env.GOOGLE_CLIENT_ID;
           const clientSecret = env.GOOGLE_CLIENT_SECRET;
-          const appUrl = env.APP_URL || 'http://localhost:3000';
-
           const code = url.searchParams.get('code');
           const errorParam = url.searchParams.get('error');
+          const stateParam = url.searchParams.get('state');
+          const appUrl = stateParam ? decodeURIComponent(stateParam) : (env.APP_URL || 'http://localhost:3000');
 
-          if (errorParam) {
-            return Response.redirect(`${appUrl}/auth-callback?error=${encodeURIComponent(errorParam)}`, 302);
-          }
           if (!code) {
-            return Response.redirect(`${appUrl}/auth-callback?error=no_code`, 302);
+            return Response.redirect(`${appUrl}/auth-callback?error=${encodeURIComponent(errorParam || 'no_code')}`, 302);
           }
 
           const redirectUri = `${new URL(request.url).origin}/api/auth/google/callback`;
