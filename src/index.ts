@@ -8,6 +8,9 @@
 // ─────────────────────────────────────────────
 interface Env {
   DB: D1Database;
+  GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET: string;
+  APP_URL: string; // e.g. https://plm.trann46698.workers.dev or http://localhost:3000
 }
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -66,6 +69,29 @@ function nanoid(): string {
 // XP → Level formula (same as frontend)
 function xpToLevel(xp: number): number {
   return Math.floor(xp / 100) + 1;
+}
+
+// ─────────────────────────────────────────────
+// AUTH HELPERS (Web Crypto PBKDF2)
+// ─────────────────────────────────────────────
+function bufToHex(buf: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hashPassword(password: string, salt: string): Promise<string> {
+  const enc = new TextEncoder();
+  const keyMat = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: enc.encode(salt), iterations: 100000, hash: 'SHA-256' },
+    keyMat, 256
+  );
+  return bufToHex(bits);
+}
+
+function generateSalt(): string {
+  const arr = new Uint8Array(16);
+  crypto.getRandomValues(arr);
+  return bufToHex(arr.buffer);
 }
 
 // ─────────────────────────────────────────────
@@ -1076,6 +1102,149 @@ export default {
         params.push(limit);
         const { results } = await db.prepare(q).bind(...params).all();
         return ok(results);
+      }
+
+      if (base === 'auth') {
+        // POST /api/auth/register
+        if (id === 'register' && method === 'POST') {
+          const { username, password, display_name } = await parseBody(request) as { username?: string; password?: string; display_name?: string };
+          if (!username || !password) return err('username and password are required');
+          if ((username as string).length < 3) return err('Username must be at least 3 characters');
+          if ((password as string).length < 6) return err('Password must be at least 6 characters');
+
+          const existing = await db.prepare('SELECT id FROM users WHERE username = ?').bind(username).first();
+          if (existing) return err('Username already taken', 409);
+
+          const salt = generateSalt();
+          const hash = await hashPassword(password as string, salt);
+          const uid = nanoid();
+          await db.prepare(
+            `INSERT INTO users (id, username, display_name, password_hash, password_salt, language, app_mode)
+             VALUES (?, ?, ?, ?, ?, 'vi', 'adult')`
+          ).bind(uid, username, display_name || username, hash, salt).run();
+
+          const user = await db.prepare('SELECT id, username, display_name, email, xp, level, streak, coins, language, app_mode FROM users WHERE id = ?').bind(uid).first();
+          return ok(user);
+        }
+
+        // POST /api/auth/login
+        if (id === 'login' && method === 'POST') {
+          const { username, password } = await parseBody(request) as { username?: string; password?: string };
+          if (!username || !password) return err('username and password are required');
+
+          const user = await db.prepare(
+            'SELECT id, username, display_name, email, xp, level, streak, coins, language, app_mode, password_hash, password_salt FROM users WHERE username = ?'
+          ).bind(username).first<{ id: string; username: string; display_name: string; email: string; xp: number; level: number; streak: number; coins: number; language: string; app_mode: string; password_hash: string | null; password_salt: string | null }>();
+
+          if (!user) return err('Invalid username or password', 401);
+          if (!user.password_hash || !user.password_salt) return err('Account has no password set. Please reset your password.', 401);
+
+          const hash = await hashPassword(password as string, user.password_salt);
+          if (hash !== user.password_hash) return err('Invalid username or password', 401);
+
+          const { password_hash: _h, password_salt: _s, ...safeUser } = user;
+          return ok(safeUser);
+        }
+
+        // POST /api/auth/set-password  (for existing anonymous accounts to claim ownership)
+        if (id === 'set-password' && method === 'POST') {
+          const { user_id, password } = await parseBody(request) as { user_id?: string; password?: string };
+          if (!user_id || !password) return err('user_id and password are required');
+          if ((password as string).length < 6) return err('Password must be at least 6 characters');
+
+          const user = await db.prepare('SELECT id, password_hash FROM users WHERE id = ?').bind(user_id).first<{ id: string; password_hash: string | null }>();
+          if (!user) return notFound('User');
+          if (user.password_hash) return err('Password already set. Use login instead.', 409);
+
+          const salt = generateSalt();
+          const hash = await hashPassword(password as string, salt);
+          await db.prepare("UPDATE users SET password_hash = ?, password_salt = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(hash, salt, user_id).run();
+          return ok({ message: 'Password set successfully' });
+        }
+
+        // GET /api/auth/google  — redirect to Google OAuth
+        if (id === 'google' && !sub && method === 'GET') {
+          const clientId = env.GOOGLE_CLIENT_ID;
+          if (!clientId) return err('Google OAuth not configured', 503);
+          const redirectUri = `${new URL(request.url).origin}/api/auth/google/callback`;
+          const params = new URLSearchParams({
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            response_type: 'code',
+            scope: 'openid email profile',
+            access_type: 'online',
+          });
+          return Response.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`, 302);
+        }
+
+        // GET /api/auth/google/callback  — handle OAuth callback
+        if (id === 'google' && sub === 'callback' && method === 'GET') {
+          const clientId = env.GOOGLE_CLIENT_ID;
+          const clientSecret = env.GOOGLE_CLIENT_SECRET;
+          const appUrl = env.APP_URL || 'http://localhost:3000';
+
+          const code = url.searchParams.get('code');
+          const errorParam = url.searchParams.get('error');
+
+          if (errorParam) {
+            return Response.redirect(`${appUrl}/auth-callback?error=${encodeURIComponent(errorParam)}`, 302);
+          }
+          if (!code) {
+            return Response.redirect(`${appUrl}/auth-callback?error=no_code`, 302);
+          }
+
+          const redirectUri = `${new URL(request.url).origin}/api/auth/google/callback`;
+
+          // Exchange code for tokens
+          const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              code, client_id: clientId, client_secret: clientSecret,
+              redirect_uri: redirectUri, grant_type: 'authorization_code',
+            }),
+          });
+          const tokenData = await tokenRes.json() as { access_token?: string; error?: string };
+          if (!tokenData.access_token) {
+            return Response.redirect(`${appUrl}/auth-callback?error=token_exchange_failed`, 302);
+          }
+
+          // Get user info from Google
+          const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          });
+          const googleUser = await userInfoRes.json() as { sub: string; name: string; email: string; picture?: string };
+
+          // Find or create user
+          let dbUser = await db.prepare('SELECT id, username FROM users WHERE google_id = ?').bind(googleUser.sub).first<{ id: string; username: string }>();
+          if (!dbUser) {
+            // Check if email matches existing user
+            if (googleUser.email) {
+              dbUser = await db.prepare('SELECT id, username FROM users WHERE email = ?').bind(googleUser.email).first<{ id: string; username: string }>();
+              if (dbUser) {
+                // Link Google ID to existing account
+                await db.prepare("UPDATE users SET google_id = ?, display_name = COALESCE(display_name, ?), avatar_url = COALESCE(avatar_url, ?), updated_at = datetime('now') WHERE id = ?")
+                  .bind(googleUser.sub, googleUser.name, googleUser.picture || null, dbUser.id).run();
+              }
+            }
+            if (!dbUser) {
+              // Create new user
+              const uid = nanoid();
+              const baseUsername = googleUser.email ? googleUser.email.split('@')[0] : `user_${nanoid().slice(0,6)}`;
+              // Ensure username is unique
+              const existing = await db.prepare('SELECT id FROM users WHERE username = ?').bind(baseUsername).first();
+              const username = existing ? `${baseUsername}_${nanoid().slice(0,4)}` : baseUsername;
+              await db.prepare(
+                `INSERT INTO users (id, username, display_name, email, avatar_url, google_id, language, app_mode)
+                 VALUES (?, ?, ?, ?, ?, ?, 'vi', 'adult')`
+              ).bind(uid, username, googleUser.name, googleUser.email || null, googleUser.picture || null, googleUser.sub).run();
+              dbUser = { id: uid, username };
+            }
+          }
+
+          return Response.redirect(`${appUrl}/auth-callback?uid=${dbUser.id}&method=google`, 302);
+        }
       }
 
       return err('Not found', 404);
