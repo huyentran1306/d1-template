@@ -145,15 +145,16 @@ export default {
             const uid = nanoid();
             await db
               .prepare(
-                `INSERT INTO users (id, username, email, language, app_mode)
-                 VALUES (?, ?, ?, ?, ?)`
+                `INSERT INTO users (id, username, email, language, app_mode, target_languages)
+                 VALUES (?, ?, ?, ?, ?, ?)`
               )
               .bind(
                 uid,
                 username,
                 (body.email as string) || null,
-                (body.language as string) || 'en',
-                (body.app_mode as string) || 'adult'
+                (body.language as string) || 'vi',
+                (body.app_mode as string) || 'adult',
+                (body.target_languages as string) || 'en'
               )
               .run();
             // Initialize game state
@@ -195,6 +196,7 @@ export default {
           if (body.avatar_url !== undefined) { fields.push('avatar_url = ?'); values.push(body.avatar_url); }
           if (body.language) { fields.push('language = ?'); values.push(body.language); }
           if (body.app_mode) { fields.push('app_mode = ?'); values.push(body.app_mode); }
+          if (body.target_languages !== undefined) { fields.push('target_languages = ?'); values.push(body.target_languages); }
           if (body.streak !== undefined) { fields.push('streak = ?'); values.push(body.streak); }
           if (body.coins !== undefined) { fields.push('coins = ?'); values.push(body.coins); }
 
@@ -213,10 +215,11 @@ export default {
 
       // ── VOCABULARY ───────────────────────────
       if (base === 'vocab') {
-        // GET /api/vocab?userId=&category=&limit=&offset=
+        // GET /api/vocab?userId=&category=&limit=&offset=&language=
         if (method === 'GET' && !id) {
           const userId = url.searchParams.get('userId');
           const category = url.searchParams.get('category');
+          const language = url.searchParams.get('language'); // 'en' | 'zh' | null (all)
           const limit = parseInt(url.searchParams.get('limit') || '50');
           const offset = parseInt(url.searchParams.get('offset') || '0');
 
@@ -230,6 +233,7 @@ export default {
             `;
             const params: JsonValue[] = [userId, userId];
             if (category) { q += ' AND v.category = ?'; params.push(category); }
+            if (language) { q += ' AND v.language = ?'; params.push(language); }
             q += ' ORDER BY v.difficulty, v.word LIMIT ? OFFSET ?';
             params.push(limit, offset);
             const { results } = await db.prepare(q).bind(...params).all();
@@ -238,6 +242,7 @@ export default {
             let q = 'SELECT * FROM vocabulary WHERE created_by IS NULL';
             const params: JsonValue[] = [];
             if (category) { q += ' AND category = ?'; params.push(category); }
+            if (language) { q += ' AND language = ?'; params.push(language); }
             q += ' ORDER BY difficulty, word LIMIT ? OFFSET ?';
             params.push(limit, offset);
             const { results } = await db.prepare(q).bind(...params).all();
@@ -1007,6 +1012,55 @@ export default {
           mood_week: weekMood.results,
           expenses_30d: totalExpenses?.total || 0,
         });
+      }
+
+      // ── STORIES ──────────────────────────────
+      if (base === 'stories') {
+        // GET /api/stories?language=en&level=beginner&limit=20
+        if (method === 'GET' && !id) {
+          const language = url.searchParams.get('language') || 'en';
+          const level = url.searchParams.get('level');
+          const limit = parseInt(url.searchParams.get('limit') || '30');
+          let q = 'SELECT * FROM stories WHERE language = ?';
+          const params: JsonValue[] = [language];
+          if (level) { q += ' AND level = ?'; params.push(level); }
+          q += ' ORDER BY id LIMIT ?';
+          params.push(limit);
+          const { results } = await db.prepare(q).bind(...params).all();
+          return ok(results);
+        }
+        // GET /api/stories/:id
+        if (method === 'GET' && id) {
+          const story = await db.prepare('SELECT * FROM stories WHERE id = ?').bind(id).first();
+          if (!story) return notFound('Story');
+          return ok(story);
+        }
+      }
+
+      // ── ROLEPLAY ─────────────────────────────
+      if (base === 'roleplay') {
+        // GET /api/roleplay?language=en&level=beginner
+        if (method === 'GET' && !id) {
+          const language = url.searchParams.get('language') || 'en';
+          const level = url.searchParams.get('level');
+          const limit = parseInt(url.searchParams.get('limit') || '20');
+          let q = 'SELECT * FROM roleplay_scenarios WHERE language = ?';
+          const params: JsonValue[] = [language];
+          if (level) { q += ' AND level = ?'; params.push(level); }
+          q += ' ORDER BY id LIMIT ?';
+          params.push(limit);
+          const { results } = await db.prepare(q).bind(...params).all();
+          return ok(results);
+        }
+      }
+
+      // ── SPEAKING PROMPTS ─────────────────────
+      if (base === 'speaking-prompts') {
+        if (method === 'GET' && !id) {
+          const language = url.searchParams.get('language') || 'en';
+          const { results } = await db.prepare('SELECT * FROM speaking_prompts WHERE language = ? ORDER BY id').bind(language).all();
+          return ok(results);
+        }
       }
 
       // ── ACTIVITY ─────────────────────────────
