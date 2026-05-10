@@ -225,6 +225,7 @@ export default {
           if (body.target_languages !== undefined) { fields.push('target_languages = ?'); values.push(body.target_languages); }
           if (body.streak !== undefined) { fields.push('streak = ?'); values.push(body.streak); }
           if (body.coins !== undefined) { fields.push('coins = ?'); values.push(body.coins); }
+          if (body.hsk_level !== undefined) { fields.push('hsk_level = ?'); values.push(body.hsk_level); }
 
           if (fields.length === 0) return err('No fields to update');
           fields.push("updated_at = datetime('now')");
@@ -241,11 +242,12 @@ export default {
 
       // ── VOCABULARY ───────────────────────────
       if (base === 'vocab') {
-        // GET /api/vocab?userId=&category=&limit=&offset=&language=
+        // GET /api/vocab?userId=&category=&limit=&offset=&language=&hsk_level=
         if (method === 'GET' && !id) {
           const userId = url.searchParams.get('userId');
           const category = url.searchParams.get('category');
           const language = url.searchParams.get('language'); // 'en' | 'zh' | null (all)
+          const hskLevel = url.searchParams.get('hsk_level'); // '1' | '2' | '3' | '4' | null
           const limit = parseInt(url.searchParams.get('limit') || '50');
           const offset = parseInt(url.searchParams.get('offset') || '0');
 
@@ -260,6 +262,7 @@ export default {
             const params: JsonValue[] = [userId, userId];
             if (category) { q += ' AND v.category = ?'; params.push(category); }
             if (language) { q += ' AND v.language = ?'; params.push(language); }
+            if (hskLevel) { q += ' AND v.hsk_level = ?'; params.push(parseInt(hskLevel)); }
             q += ' ORDER BY v.difficulty, v.word LIMIT ? OFFSET ?';
             params.push(limit, offset);
             const { results } = await db.prepare(q).bind(...params).all();
@@ -269,6 +272,7 @@ export default {
             const params: JsonValue[] = [];
             if (category) { q += ' AND category = ?'; params.push(category); }
             if (language) { q += ' AND language = ?'; params.push(language); }
+            if (hskLevel) { q += ' AND hsk_level = ?'; params.push(parseInt(hskLevel)); }
             q += ' ORDER BY difficulty, word LIMIT ? OFFSET ?';
             params.push(limit, offset);
             const { results } = await db.prepare(q).bind(...params).all();
@@ -912,10 +916,10 @@ export default {
           const cid = nanoid();
           await db
             .prepare(
-              `INSERT INTO contacts (id, user_id, name, email, phone, company, tags, last_contact_date, reminder_days)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              `INSERT INTO contacts (id, user_id, name, email, phone, company, tags, last_contact_date, reminder_days, birthday)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
-            .bind(cid, body.user_id, body.name, body.email || null, body.phone || null, body.company || null, body.tags ? JSON.stringify(body.tags) : '[]', body.last_contact_date || null, body.reminder_days || 30)
+            .bind(cid, body.user_id, body.name, body.email || null, body.phone || null, body.company || null, body.tags ? JSON.stringify(body.tags) : '[]', body.last_contact_date || null, body.reminder_days || 30, body.birthday || null)
             .run();
           const contact = await db.prepare('SELECT * FROM contacts WHERE id = ?').bind(cid).first();
           return ok({ ...(contact as Record<string, JsonValue>), tags: body.tags || [], notes: [] });
@@ -933,6 +937,7 @@ export default {
           if (body.tags !== undefined) { fields.push('tags = ?'); values.push(JSON.stringify(body.tags)); }
           if (body.last_contact_date !== undefined) { fields.push('last_contact_date = ?'); values.push(body.last_contact_date); }
           if (body.reminder_days !== undefined) { fields.push('reminder_days = ?'); values.push(body.reminder_days); }
+          if (body.birthday !== undefined) { fields.push('birthday = ?'); values.push(body.birthday); }
           if (fields.length === 0) return err('No fields to update');
           fields.push("updated_at = datetime('now')");
           values.push(id);
@@ -1175,7 +1180,7 @@ export default {
             response_type: 'code',
             scope: 'openid email profile',
             access_type: 'online',
-            state: encodeURIComponent(originApp),
+            state: originApp,  // URLSearchParams handles encoding automatically
           });
           return Response.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params}`, 302);
         }
@@ -1187,7 +1192,7 @@ export default {
           const code = url.searchParams.get('code');
           const errorParam = url.searchParams.get('error');
           const stateParam = url.searchParams.get('state');
-          const appUrl = stateParam ? decodeURIComponent(stateParam) : (env.APP_URL || 'http://localhost:3000');
+          const appUrl = stateParam || (env.APP_URL || 'http://localhost:3000');
 
           if (!code) {
             return Response.redirect(`${appUrl}/auth-callback?error=${encodeURIComponent(errorParam || 'no_code')}`, 302);
@@ -1217,13 +1222,17 @@ export default {
 
           // Find or create user
           let dbUser = await db.prepare('SELECT id, username FROM users WHERE google_id = ?').bind(googleUser.sub).first<{ id: string; username: string }>();
-          if (!dbUser) {
+          if (dbUser) {
+            // Returning Google user — always refresh display_name and avatar from Google
+            await db.prepare("UPDATE users SET display_name = ?, avatar_url = COALESCE(?, avatar_url), updated_at = datetime('now') WHERE id = ?")
+              .bind(googleUser.name, googleUser.picture || null, dbUser.id).run();
+          } else {
             // Check if email matches existing user
             if (googleUser.email) {
               dbUser = await db.prepare('SELECT id, username FROM users WHERE email = ?').bind(googleUser.email).first<{ id: string; username: string }>();
               if (dbUser) {
-                // Link Google ID to existing account
-                await db.prepare("UPDATE users SET google_id = ?, display_name = COALESCE(display_name, ?), avatar_url = COALESCE(avatar_url, ?), updated_at = datetime('now') WHERE id = ?")
+                // Link Google ID to existing account — always update display_name from Google
+                await db.prepare("UPDATE users SET google_id = ?, display_name = ?, avatar_url = COALESCE(?, avatar_url), updated_at = datetime('now') WHERE id = ?")
                   .bind(googleUser.sub, googleUser.name, googleUser.picture || null, dbUser.id).run();
               }
             }
@@ -1242,7 +1251,9 @@ export default {
             }
           }
 
-          return Response.redirect(`${appUrl}/auth-callback?uid=${dbUser.id}&method=google`, 302);
+          // Pass display_name in redirect so frontend can use it immediately without extra DB fetch
+          const encodedName = encodeURIComponent(googleUser.name || '');
+          return Response.redirect(`${appUrl}/auth-callback?uid=${dbUser.id}&method=google&display_name=${encodedName}`, 302);
         }
       }
 
